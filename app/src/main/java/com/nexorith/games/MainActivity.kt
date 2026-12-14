@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.view.MotionEvent
 import android.widget.*
 import kotlin.concurrent.thread
+import rikka.shizuku.Shizuku
 
 class MainActivity : Activity() {
     private lateinit var box: LinearLayout
@@ -23,6 +24,14 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { setBackgroundColor(0xFF0B0F1A.toInt()); fitsSystemWindows = true; addView(box) })
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
 
+        title("Akses")
+        val access = text("Memeriksa...")
+        button("Izinkan Shizuku") {
+            if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false)) toast("Shizuku belum berjalan")
+            else if (Sys.shizuku()) toast("Sudah diizinkan")
+            else Shizuku.requestPermission(7)
+        }
+        Shizuku.addRequestPermissionResultListener(listener)
         title("Dashboard"); stats = text("Memuat...")
         val thermal = text("")
 
@@ -30,10 +39,11 @@ class MainActivity : Activity() {
             val root = Sys.root
             val gov = Sys.governors()
             runOnUiThread {
+                access.text = if (root) "Mode: Root" else if (Sys.shizuku()) "Mode: Shizuku" else "Mode: Tanpa root"
                 title("Mode Performa")
                 if (root && gov.isNotEmpty()) modes.forEachIndexed { i, n -> button(n) { bg { Sys.setMode(i) } } }
                 else text("Butuh root dan dukungan governor")
-                if (root) refreshRates()
+                if (Sys.priv) refreshRates()
                 tools()
                 touch()
                 library()
@@ -50,6 +60,11 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    private val listener = Shizuku.OnRequestPermissionResultListener { _, r ->
+        if (r == android.content.pm.PackageManager.PERMISSION_GRANTED) recreate()
+    }
+    override fun onDestroy() { Shizuku.removeRequestPermissionResultListener(listener); super.onDestroy() }
 
     override fun onResume() { super.onResume(); visible = true }
     override fun onPause() { visible = false; super.onPause() }
@@ -90,15 +105,44 @@ class MainActivity : Activity() {
         toast("$label: ${if (v == 1) "ON" else "OFF"}")
     }
 
+    private fun guard(mode: String, width: Int = 16) {
+        if (!Settings.canDrawOverlays(this)) return open(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+        startForegroundService(Intent(this, TouchGuard::class.java).setAction(mode).putExtra("width", width))
+    }
+
     private fun touch() {
-        title("Multi-touch Test")
-        text("Sentuh area di bawah dengan beberapa jari").apply {
-            minHeight = 400; setBackgroundColor(0xFF172033.toInt())
-            var max = 0
+        title("Mistouch Prevention")
+        listOf(12, 20, 32).forEach { w -> button("Blokir tepi layar $w dp") { guard("edge", w) } }
+        button("Touch Lock (kunci seluruh layar)") { guard("lock") }
+        button("Matikan Touch Guard") { stopService(Intent(this, TouchGuard::class.java)) }
+
+        title("Profil Sentuh")
+        text("Mengatur jeda tekan-lama dan durasi animasi. Tidak mengubah sensitivitas panel.")
+        listOf(Triple("Normal", 400, 1f), Triple("Responsif", 300, 0.5f), Triple("Gaming", 250, 0f)).forEach { (n, lp, an) ->
+            button("$n ($lp ms, animasi ${an}x)") { bg { TouchProfile.apply(this, lp, an) } }
+        }
+        val input = EditText(this).apply { hint = "Custom: tekan-lama ms (200-1500)"; inputType = 2; setTextColor(-1); setHintTextColor(0xFF8899AA.toInt()) }
+        input.setText(prefs.getString("lp", ""))
+        box.addView(input)
+        button("Simpan dan terapkan custom") {
+            val lp = input.text.toString().toIntOrNull()
+            if (lp == null || lp !in 200..1500) toast("Isi 200-1500")
+            else { prefs.edit().putString("lp", "$lp").apply(); bg { TouchProfile.apply(this, lp, 0.5f) } }
+        }
+        button("Kembalikan pengaturan asli") { bg { TouchProfile.restore(this) } }
+
+        title("Multi-touch dan Sampling Rate")
+        text("Geser jari terus-menerus di area ini").apply {
+            minHeight = 500; setBackgroundColor(0xFF172033.toInt())
+            var max = 0; var count = 0; var start = 0L; var hz = 0L
             setOnTouchListener { v, e ->
                 v.parent.requestDisallowInterceptTouchEvent(true)
+                if (e.actionMasked == MotionEvent.ACTION_DOWN) { v.requestUnbufferedDispatch(e); count = 0; start = e.eventTime }
                 max = maxOf(max, e.pointerCount)
-                text = if (e.actionMasked == MotionEvent.ACTION_UP) "Maksimum terdeteksi: $max jari" else "Jari aktif: ${e.pointerCount}"
+                if (e.actionMasked == MotionEvent.ACTION_MOVE) count += e.historySize + 1
+                val dur = e.eventTime - start
+                if (dur >= 500) { hz = count * 1000L / dur; count = 0; start = e.eventTime }
+                text = "Jari: ${e.pointerCount} (maks $max)\nPerkiraan sampling: $hz Hz"
                 true
             }
         }

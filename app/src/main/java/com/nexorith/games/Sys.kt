@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import java.io.File
+import android.content.pm.PackageManager
+import rikka.shizuku.Shizuku
 import java.util.concurrent.TimeUnit
 
 object Sys {
@@ -19,7 +21,22 @@ object Sys {
     } catch (e: Exception) { "" }
 
     val root by lazy { run("su", "-c", "id").contains("uid=0") }
-    fun su(c: String) = if (root) run("su", "-c", c) else ""
+    fun shizuku() = runCatching {
+        Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+    val priv get() = root || shizuku()
+
+    // newProcess bersifat private di API 13, diakses lewat reflection
+    private fun shz(c: String): String = try {
+        val m = Shizuku::class.java.getDeclaredMethod("newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
+        m.isAccessible = true
+        val p = m.invoke(null, arrayOf("sh", "-c", "($c) 2>&1"), null, null) as Process
+        val out = p.inputStream.bufferedReader().readText().trim()
+        p.waitFor()
+        out
+    } catch (e: Exception) { "" }
+
+    fun su(c: String) = if (root) run("su", "-c", c) else if (shizuku()) shz(c) else ""
     private fun read(path: String): String? =
         runCatching { File(path).readText().trim() }.getOrNull()
             ?: su("cat $path 2>/dev/null").ifEmpty { null }
@@ -70,7 +87,7 @@ object Sys {
 
     // FPS layer game via SurfaceFlinger (root, eksperimental)
     fun fps(): String {
-        if (!root) return "FPS: butuh root"
+        if (!priv) return "FPS: butuh root/Shizuku"
         val layers = Regex("SurfaceView\\[[^\\n]*?\\(BLAST\\)#\\d+").findAll(su("dumpsys SurfaceFlinger --list")).map { it.value }
         for (l in layers) {
             val t = su("dumpsys SurfaceFlinger --latency '${l.replace("'", "")}'").lines().drop(1)
